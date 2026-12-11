@@ -18,8 +18,8 @@ RUN curl -sSfL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSI
 # the SDK's build tools and the platform an APK is linked against, for
 # packaging the app without Gradle
 ARG CMDLINE_TOOLS=11076708
-ARG SDK_PLATFORM=34
-ARG BUILD_TOOLS=34.0.0
+ARG SDK_PLATFORM=35
+ARG BUILD_TOOLS=35.0.0
 RUN curl -sSfL "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS}_latest.zip" -o /tmp/tools.zip \
     && mkdir -p /opt/sdk/cmdline-tools \
     && unzip -q /tmp/tools.zip -d /opt/sdk/cmdline-tools \
@@ -31,7 +31,23 @@ RUN curl -sSfL "https://dl.google.com/android/repository/commandlinetools-linux-
 ENV ANDROID_HOME=/opt/sdk \
     BUILD_TOOLS_BIN=/opt/sdk/build-tools/${BUILD_TOOLS} \
     ANDROID_JAR=/opt/sdk/platforms/android-${SDK_PLATFORM}/android.jar
-ENV RUSTUP_HOME=/opt/rustup PATH=/opt/cargo/bin:$PATH
+# Kotlin compiler and Jetpack XR libraries (SceneCore 1.0.0 + Runtime 1.0.0)
+ARG KOTLIN_VERSION=2.1.20
+ARG GRADLE_VERSION=8.11.1
+RUN curl -sSfL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o /tmp/kotlinc.zip \
+    && unzip -q /tmp/kotlinc.zip -d /opt \
+    && rm /tmp/kotlinc.zip \
+    && chmod -R a+rX /opt/kotlinc
+COPY xr-deps /tmp/xr-deps
+RUN curl -sSfL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip \
+    && unzip -q /tmp/gradle.zip -d /tmp \
+    && /tmp/gradle-${GRADLE_VERSION}/bin/gradle --no-daemon -p /tmp/xr-deps extractXrDeps -PoutDir=/opt/xr-deps \
+    && "${BUILD_TOOLS_BIN}/d8" --min-api ${ANDROID_API} --lib "${ANDROID_JAR}" --intermediate --output /opt/xr-deps/xr-libs.zip /opt/xr-deps/runtime/*.jar \
+    && rm -rf /tmp/gradle.zip /tmp/gradle-${GRADLE_VERSION} /tmp/xr-deps /root/.gradle \
+    && chmod -R a+rX /opt/xr-deps
+ENV KOTLINC=/opt/kotlinc/bin/kotlinc \
+    XR_DEPS=/opt/xr-deps
+ENV RUSTUP_HOME=/opt/rustup PATH=/opt/cargo/bin:/opt/kotlinc/bin:$PATH
 RUN curl -sSf https://sh.rustup.rs | CARGO_HOME=/opt/cargo sh -s -- -y --profile minimal --component rustfmt,clippy --no-modify-path --target aarch64-linux-android \
     && chmod -R a+rX /opt/rustup /opt/cargo
 ENV ANDROID_NDK_HOME=/opt/ndk \

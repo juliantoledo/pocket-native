@@ -160,6 +160,31 @@ pub fn stacked() -> bool {
     STACKED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// whether the primary window renders stereoscopic 3D side-by-side (left eye
+/// on the left half, right eye on the right half), for Android XR SurfaceEntity.
+pub(super) static STEREO_SBS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// enables or disables stereoscopic side-by-side presentation on the primary window.
+pub fn set_stereo_sbs(enabled: bool) {
+    STEREO_SBS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// whether stereoscopic side-by-side presentation is active.
+pub fn stereo_sbs() -> bool {
+    STEREO_SBS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// waits up to half a second for the GL thread to release `old` after a window swap.
+pub fn wait_window_released(old: *mut c_void) {
+    if old.is_null() {
+        return;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while WINDOW_IN_USE.load(std::sync::atomic::Ordering::Acquire) == old && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// a second native window, on a second display, that one of the screens
 /// goes to by itself, null for none, and the one the GL thread has a
 /// surface on, which set_second_window waits to see go before its window
@@ -967,6 +992,17 @@ pub(super) fn second_surface(panel: &mut Panel) -> Option<(egl::types::EGLSurfac
             log::info!("a screen goes to a {width}x{height} second window");
             panel.second = Some((surface, wanted, (width, height)));
         }
+    } else if let Some((surface, _, size)) = panel.second.as_mut() {
+        // Re-query dimensions so XR bottom panel resizes take effect immediately.
+        let (mut width, mut height) = (0, 0);
+        // SAFETY: `surface` is a live EGLSurface created on `egl.display`.
+        unsafe {
+            egl.egl.QuerySurface(egl.display, *surface, egl::WIDTH as i32, &mut width);
+            egl.egl.QuerySurface(egl.display, *surface, egl::HEIGHT as i32, &mut height);
+        }
+        if width > 0 && height > 0 && (width, height) != *size {
+            *size = (width, height);
+        }
     }
     panel.second.map(|(surface, _, size)| (surface, size))
 }
@@ -1023,12 +1059,16 @@ pub(super) unsafe fn draw_second(
     gl.active_texture(glow::TEXTURE0);
     gl.bind_sampler(0, None);
     gl.uniform_1_i32(gl.get_uniform_location(program, "source").as_ref(), 0);
-    let drawn = draw_parts(gl, panel, program, linear, None, height, fit, layout, parts);
+    let drawn = draw_parts(gl, panel, program, linear, None, height, fit, layout, parts, false);
     let swapped = egl.egl.SwapBuffers(egl.display, surface) != 0;
     egl.egl.MakeCurrent(egl.display, egl.surface(), egl.surface(), egl.context);
     drawn?;
     if !swapped {
         log::warn!("could not swap the second window's buffers, 0x{:X}", egl.egl.GetError());
+        if let Some((old_surface, ..)) = panel.second.take() {
+            egl.egl.DestroySurface(egl.display, old_surface);
+            SECOND_IN_USE.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+        }
     }
     Ok(())
 }
@@ -1046,6 +1086,7 @@ pub(super) unsafe fn draw_parts(
     fit: Fit,
     layout: (i32, i32),
     parts: Vec<Part>,
+    stereo_overlay: bool,
 ) -> Result<(), String> {
             let framebuffer_height = height;
             let bottom = parts.iter().find_map(|part| match part {
@@ -1100,7 +1141,16 @@ pub(super) unsafe fn draw_parts(
                         continue;
                     }
                     Part::Overlay(overlay) if overlay.whole => {
-                        draw_overlay(gl, panel, &overlay, height, fit, layout)?;
+                        if stereo_overlay {
+                            let half = layout.0 / 2;
+                            let left_fit = Fit::new(layout, (fit.x(half) - fit.x(0), fit.y(layout.1) - fit.y(0)));
+                            let left_fit = Fit { left: fit.left + left_fit.left, top: fit.top + left_fit.top, scale: left_fit.scale };
+                            draw_overlay(gl, panel, &overlay, height, left_fit, layout)?;
+                            let right_fit = Fit { left: fit.left + (fit.x(half) - fit.x(0)) as f32 + (left_fit.left - fit.left), ..left_fit };
+                            draw_overlay(gl, panel, &overlay, height, right_fit, layout)?;
+                        } else {
+                            draw_overlay(gl, panel, &overlay, height, fit, layout)?;
+                        }
                         continue;
                     }
                     Part::Overlay(overlay) => {
@@ -1108,7 +1158,16 @@ pub(super) unsafe fn draw_parts(
                         // stacked, or at the top of a portrait window, over the
                         // screens and clear of the controls under them
                         let down = if stacked() || layout.1 > layout.0 { 0 } else { (layout.1 - 480) / 2 };
-                        draw_overlay(gl, panel, &overlay, height, fit.inset((layout.0 - 640) / 2, down), (640, 480))?;
+                        if stereo_overlay {
+                            // Duplicate 2D menus/status identically into both eyes (zero disparity)
+                            // so they remain crisp and readable on the SBS XR SurfaceEntity.
+                            let half = layout.0 / 2;
+                            let eye_inset = (half - 640) / 2;
+                            draw_overlay(gl, panel, &overlay, height, fit.inset(eye_inset, down), (640, 480))?;
+                            draw_overlay(gl, panel, &overlay, height, fit.inset(half + eye_inset, down), (640, 480))?;
+                        } else {
+                            draw_overlay(gl, panel, &overlay, height, fit.inset((layout.0 - 640) / 2, down), (640, 480))?;
+                        }
                         continue;
                     }
                     Part::Pixels { index, pixels, width, height, area, smooth } => {
@@ -1130,7 +1189,7 @@ pub(super) unsafe fn draw_parts(
                         };
                         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                         gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
-                        let (area, clip) = cropped(fit.area(area), index == 0, framebuffer_height);
+                        let (area, clip) = cropped(fit.area(area), index != 1, framebuffer_height);
                         (texture, [width as i32, height as i32, 0, 0], 1, area, smooth, clip)
                     }
                 };
@@ -1273,7 +1332,7 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                     let top = SECOND_SHOWS_TOP.load(std::sync::atomic::Ordering::Relaxed);
                     parts.into_iter().partition(|part| match part {
                         Part::Surface { top: is_top, .. } => *is_top != top,
-                        Part::Pixels { index, .. } => (*index == 0) != top,
+                        Part::Pixels { index, .. } => (*index != 1) != top,
                         Part::Cursor { .. } => top,
                         // one over the bottom screen goes where it is
                         Part::Overlay(overlay) => !overlay.bottom || top,
@@ -1281,7 +1340,8 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 }
                 None => (parts, Vec::new()),
             };
-            draw_parts(&gl, panel, program, linear, framebuffer, height, fit, layout, parts)?;
+            let stereo_overlay = stereo_sbs() && !SECOND_SHOWS_TOP.load(std::sync::atomic::Ordering::Relaxed);
+            draw_parts(&gl, panel, program, linear, framebuffer, height, fit, layout, parts, stereo_overlay)?;
             if let Output::Offscreen(_) = panel.output {
                 if let Some(path) = std::env::var_os("ZAKURO_PANEL_SHOT") {
                     let mut data = vec![0u8; (width * height * 4) as usize];
@@ -1321,7 +1381,13 @@ pub(super) fn show(gl: GlRef, parts: Vec<Part>, frames: u32) -> Result<(), Strin
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
             }
             if panel.egl.egl.SwapBuffers(panel.egl.display, panel.egl.surface()) == 0 {
-                return Err("could not swap the panel's buffers".into());
+                let err = panel.egl.egl.GetError();
+                if matches!(panel.output, Output::Window(_)) {
+                    log::warn!("panel SwapBuffers failed (0x{err:X}), recreating EGL surface on next frame");
+                    follow_window(panel.egl, std::ptr::null_mut());
+                    return Ok(());
+                }
+                return Err(format!("could not swap the panel's buffers, 0x{err:X}"));
             }
             if let Some((surface, size)) = second {
                 draw_second(&gl, panel, program, linear, empty, surface, size, second_parts)?;
@@ -1395,7 +1461,7 @@ pub(super) struct Panel {
     pub(super) egl: &'static Egl,
     pub(super) output: Output,
     pub(super) program: Option<glow::Program>,
-    pub(super) textures: [Option<(glow::Texture, u32, u32)>; 2],
+    pub(super) textures: [Option<(glow::Texture, u32, u32)>; 3],
     pub(super) empty: Option<glow::VertexArray>,
     /// linear filtering for the screen drawn smooth.
     pub(super) linear: Option<glow::Sampler>,

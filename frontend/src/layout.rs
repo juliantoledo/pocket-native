@@ -37,21 +37,23 @@ pub fn shown(settings: &crate::settings::Settings) -> [Option<[i32; 4]>; 2] {
         }
         return shown;
     }
-    zakuro_gpu::set_second_shows_top(settings.swapped);
+    let swapped = settings.swapped && !crate::xr::is_active();
+    zakuro_gpu::set_second_shows_top(swapped);
     let (width, height) = (size.0 as f32, size.1 as f32);
-    let (here, there) = if settings.swapped { (BOTTOM, TOP) } else { (TOP, BOTTOM) };
+    let top_shape = if zakuro_gpu::stereo_sbs() { [TOP[0] * 2.0, TOP[1]] } else { TOP };
+    let (here, there) = if swapped { (BOTTOM, top_shape) } else { (top_shape, BOTTOM) };
     let scale = (width / here[0]).min(height / here[1]);
     let (a, b) = ((here[0] * scale).round() as i32, (here[1] * scale).round() as i32);
     // the screen on the panel is the top one unless they are swapped, and
     // the second window stretches the other as the settings say
-    let filled = if stretch(settings).stretches(!settings.swapped) {
+    let filled = if crate::xr::is_active() || stretch(settings).stretches(!swapped) {
         Some([0, 0, size.0 as i32, size.1 as i32])
     } else {
         Some([(size.0 as i32 - a) / 2, (size.1 as i32 - b) / 2, a, b])
     };
-    zakuro_gpu::set_second_stretched(stretch(settings).stretches(settings.swapped));
+    zakuro_gpu::set_second_stretched(crate::xr::is_active() || stretch(settings).stretches(swapped));
     let alone = Some([0, 0, there[0] as i32, there[1] as i32]);
-    if settings.swapped { [alone, filled] } else { [filled, alone] }
+    if swapped { [alone, filled] } else { [filled, alone] }
 }
 
 /// the areas while the keyboard is up over the bottom screen: as shown when

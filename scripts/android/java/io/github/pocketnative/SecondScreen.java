@@ -13,6 +13,7 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import io.github.pocketnative.xr.XrDeviceUtil;
 
 /**
  * One of the 3DS's screens on the handheld's second display, the bottom one
@@ -35,6 +36,10 @@ public final class SecondScreen implements SurfaceHolder.Callback, View.OnTouchL
      * the activity's own thread, and says whether there was such a display.
      */
     public static boolean show(final Activity activity) {
+        // On Android XR, XrSpatialEmulationManager owns the secondary bottom panel surface.
+        if (XrDeviceUtil.hasSpatialApi(activity)) {
+            return false;
+        }
         DisplayManager displays = (DisplayManager) activity.getSystemService(Context.DISPLAY_SERVICE);
         int own = activity.getWindowManager().getDefaultDisplay().getDisplayId();
         Display other = null;

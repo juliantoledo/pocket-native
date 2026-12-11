@@ -26,15 +26,73 @@ sed -e "s|@PACKAGE@|$package|" -e "s|@VERSION_CODE@|$code|" -e "s|@VERSION@|$ver
     "$here/AndroidManifest.xml" > "$work/AndroidManifest.xml"
 
 "$BUILD_TOOLS_BIN/aapt2" compile --dir "$here/res" -o "$work/res.zip"
-"$BUILD_TOOLS_BIN/aapt2" link -o "$work/unaligned.apk" --manifest "$work/AndroidManifest.xml" -I "$ANDROID_JAR" -A "$assets" "$work/res.zip"
+aapt_inputs=("$work/res.zip")
+extra_pkgs=""
+xr_deps="${XR_DEPS:-/opt/xr-deps}"
+mkdir -p "$work/assets" "$work/gen"
+if [ -d "$assets" ] && [ -n "$(ls -A "$assets" 2>/dev/null)" ]; then
+    cp -r "$assets"/. "$work/assets/"
+fi
+if [ -d "$xr_deps/assets" ] && [ -n "$(ls -A "$xr_deps/assets" 2>/dev/null)" ]; then
+    cp -r "$xr_deps/assets"/. "$work/assets/"
+fi
+if [ -d "$xr_deps/aars" ]; then
+    for aar_dir in "$xr_deps/aars"/*; do
+        [ -d "$aar_dir/res" ] || continue
+        aar_name="$(basename "$aar_dir")"
+        "$BUILD_TOOLS_BIN/aapt2" compile --dir "$aar_dir/res" -o "$work/res_${aar_name}.zip"
+        aapt_inputs+=("$work/res_${aar_name}.zip")
+        if [ -f "$aar_dir/package.txt" ]; then
+            pkg="$(tr -d '\r\n' < "$aar_dir/package.txt")"
+            if [ -n "$pkg" ]; then
+                extra_pkgs="${extra_pkgs:+${extra_pkgs}:}${pkg}"
+            fi
+        fi
+    done
+fi
+link_args=(-o "$work/unaligned.apk" --manifest "$work/AndroidManifest.xml" -I "$ANDROID_JAR" -A "$work/assets" --auto-add-overlay --java "$work/gen")
+if [ -n "$extra_pkgs" ]; then
+    link_args+=(--extra-packages "$extra_pkgs")
+fi
+"$BUILD_TOOLS_BIN/aapt2" link "${link_args[@]}" "${aapt_inputs[@]}"
+
 mkdir -p "$work/classes" "$work/dex"
-mapfile -t sources < <(find "$here/java" -name '*.java')
-javac -nowarn --release 11 -classpath "$ANDROID_JAR" -d "$work/classes" "${sources[@]}"
+compile_cp="$ANDROID_JAR"
+if [ -d "$xr_deps/compile" ]; then
+    for jar in "$xr_deps/compile"/*.jar; do
+        [ -f "$jar" ] && compile_cp="${compile_cp}:${jar}"
+    done
+fi
+
+mapfile -t kt_sources < <(find "$here/java" -name '*.kt')
+mapfile -t java_sources < <(find "$here/java" -name '*.java')
+mapfile -t gen_sources < <(find "$work/gen" -name '*.java')
+
+if [ ${#kt_sources[@]} -gt 0 ]; then
+    kotlinc_bin="${KOTLINC:-kotlinc}"
+    "$kotlinc_bin" -nowarn -jvm-target 11 -no-stdlib -classpath "$compile_cp" -d "$work/classes" "${kt_sources[@]}" "${java_sources[@]}"
+fi
+javac -nowarn --release 11 -classpath "${compile_cp}:$work/classes" -d "$work/classes" "${java_sources[@]}" "${gen_sources[@]}"
+
 mapfile -t classes < <(find "$work/classes" -name '*.class')
-"$BUILD_TOOLS_BIN/d8" --min-api 30 --lib "$ANDROID_JAR" --output "$work/dex" "${classes[@]}"
-(cd "$work/dex" && zip -q "$work/unaligned.apk" classes.dex)
+d8_inputs=("${classes[@]}")
+if [ -f "$xr_deps/xr-libs.zip" ]; then
+    d8_inputs+=("$xr_deps/xr-libs.zip")
+elif [ -d "$xr_deps/runtime" ]; then
+    for jar in "$xr_deps/runtime"/*.jar; do
+        [ -f "$jar" ] && d8_inputs+=("$jar")
+    done
+fi
+"$BUILD_TOOLS_BIN/d8" --min-api 30 --lib "$ANDROID_JAR" --output "$work/dex" "${d8_inputs[@]}"
+(cd "$work/dex" && zip -q "$work/unaligned.apk" classes*.dex)
+if [ -d "$xr_deps/services/META-INF" ]; then
+    (cd "$xr_deps/services" && zip -q -r "$work/unaligned.apk" META-INF)
+fi
 mkdir -p "$work/lib/arm64-v8a"
 cp "$engine" "$work/lib/arm64-v8a/libpocketnative.so"
+if [ -d "$xr_deps/jni/arm64-v8a" ]; then
+    cp "$xr_deps/jni/arm64-v8a"/*.so "$work/lib/arm64-v8a/" 2>/dev/null || true
+fi
 # stored, not compressed, and page-aligned by zipalign -p, so that Android
 # loads it from the APK itself rather than unpacking a second copy
 (cd "$work" && zip -q -r -0 unaligned.apk lib)

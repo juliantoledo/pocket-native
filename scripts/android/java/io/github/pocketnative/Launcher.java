@@ -60,6 +60,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+import io.github.pocketnative.xr.XrDeviceUtil;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -404,9 +405,13 @@ public final class Launcher extends Activity {
         intent.putExtra("game", folder.getAbsolutePath());
         intent.putExtra("orientation", prefs().getString("orientation", "auto"));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | (fresh ? Intent.FLAG_ACTIVITY_CLEAR_TASK : 0));
-        ActivityOptions options = ActivityOptions.makeBasic();
-        options.setLaunchDisplayId(Display.DEFAULT_DISPLAY);
-        startActivity(intent, options.toBundle());
+        if (XrDeviceUtil.isAndroidXr(this)) {
+            startActivity(intent);
+        } else {
+            ActivityOptions options = ActivityOptions.makeBasic();
+            options.setLaunchDisplayId(Display.DEFAULT_DISPLAY);
+            startActivity(intent, options.toBundle());
+        }
     }
 
     /**
@@ -1321,6 +1326,10 @@ public final class Launcher extends Activity {
         return new File(new File(getFilesDir(), "config"), "one-screen");
     }
 
+    private File xrSpatialOff() {
+        return new File(new File(getFilesDir(), "config"), "xr-spatial-off");
+    }
+
     /** the Device page in the game list's place, or the list back. */
     private void showDevice(boolean shown) {
         buildPage.setVisibility(View.GONE);
@@ -1347,7 +1356,7 @@ public final class Launcher extends Activity {
                 new String[] {"Original", "Integer scale", "4:3", "16:10", "16:9", "Stretch"},
                 indexOf(aspects, setting("aspect", "\"Original\"").replace("\"", "")), true,
                 which -> putSetting("aspect", "\"" + aspects[which] + "\"")));
-        String[] resolutions = {"Native", "1.25x", "1.5x", "1.75x", "2x", "2.25x", "2.5x", "2.75x", "3x", "3.25x", "3.5x"};
+        String[] resolutions = {"Native", "1.25x", "1.5x", "1.75x", "2x", "2.25x", "2.5x", "2.75x", "3x", "3.25x", "3.5x", "3.75x", "4x"};
         int resolution = 0;
         try {
             resolution = (int) Math.round((Double.parseDouble(setting("resolution", "1.0")) - 1.0) * 4.0);
@@ -1359,6 +1368,22 @@ public final class Launcher extends Activity {
         page.addView(choice("Smooth scaling", "Blends the pixels as the screens are scaled to fit. Off is sharper, with uneven pixels.",
                 new String[] {"On", "Off"}, "false".equals(setting("smooth", "true")) ? 1 : 0, true,
                 which -> putSetting("smooth", which == 0 ? "true" : "false")));
+        if (XrDeviceUtil.hasSpatialApi(this)) {
+            page.addView(choice("Android XR Spatial 3D", "Opens games in Full Space with a stereoscopic 3D top screen and an interactive bottom touch panel.",
+                    new String[] {"On", "Off"}, xrSpatialOff().exists() ? 1 : 0, true,
+                    which -> {
+                        File flag = xrSpatialOff();
+                        if (which == 0) {
+                            flag.delete();
+                        } else {
+                            flag.getParentFile().mkdirs();
+                            try {
+                                new FileOutputStream(flag).close();
+                            } catch (IOException ignored) {
+                            }
+                        }
+                    }));
+        }
         boolean second = getSystemService(DisplayManager.class).getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION).length > 0;
         page.addView(choice("Screens", second ? "With a second display, the bottom screen can go on it by itself." : "For handhelds with a second display. This one has one.",
                 new String[] {"Bottom on the second", "Both on this one"}, oneScreen().exists() ? 1 : 0, second,

@@ -1086,6 +1086,24 @@ impl System {
         self.gpu_work(&[], move |gpu, _, _| gpu.skip_right_eye = skip);
     }
 
+    /// updates the 3D depth slider (0.0..=1.0) in the shared page so games
+    /// render stereoscopic left/right eye frames immediately without restarting.
+    pub fn set_slider_3d(&mut self, value: f32) {
+        let value = value.clamp(0.0, 1.0);
+        self.config.slider_3d = value;
+        memory::config::set_slider_3d(self.memory.phys.shared_page_mut(), value);
+    }
+
+    /// updates the host GPU resolution multiplier live without restarting.
+    pub fn set_resolution_scale(&mut self, scale: f32) {
+        self.config.resolution = scale;
+        self.gpu_work(&[], move |gpu, _, guest| {
+            if let Err(error) = gpu.set_resolution_scale(guest, scale) {
+                log::warn!("could not change resolution to {scale}x, {error}");
+            }
+        });
+    }
+
     /// how many display transfers the GPU did, which grows with each new
     /// picture.
     pub fn transfers(&mut self) -> u64 {
@@ -1316,7 +1334,9 @@ impl System {
             presents.fetch_add(1, Ordering::AcqRel);
         }
         self.gpu_work(&[], move |gpu, _, guest| {
-            let state = Some((gpu.pictures, gpu.shown_address(0), gpu.shown_address(1)));
+            let stereo = zakuro_gpu::stereo_sbs();
+            let right_addr = if stereo { gpu.shown_right_address().unwrap_or(0) } else { 0 };
+            let state = Some((gpu.pictures, gpu.shown_address(0), gpu.shown_address(1), right_addr));
             // a halfway picture went up for something new, which goes up next
             let new = gpu.presented != state;
             let again = interpolate && std::mem::replace(&mut gpu.presented_new, new);
@@ -1331,14 +1351,38 @@ impl System {
             gpu.presented = state;
             gpu.shown += 1;
             let frames = frame.saturating_sub(std::mem::replace(&mut gpu.presented_frame, frame)).min(2) as u32;
-            let mut shown = [None, None];
-            for (index, screen) in [zakuro_common::Screen::Top, zakuro_common::Screen::Bottom].into_iter().enumerate() {
-                let Some(area) = areas[index] else { continue };
-                let image = match screen_ref(gpu, guest, screen, black) {
+            let mut shown = [None, None, None];
+            if let Some(area) = areas[0] {
+                if stereo {
+                    let left_w = area[2] / 2;
+                    let left_area = [area[0], area[1], left_w, area[3]];
+                    let right_area = [area[0] + left_w, area[1], area[2] - left_w, area[3]];
+                    let left_addr = gpu.shown_address(0);
+                    let right_eye_addr = if right_addr != 0 { right_addr } else { left_addr };
+                    let left_image = match screen_ref_addr(gpu, guest, zakuro_common::Screen::Top, left_addr, black) {
+                        Some(found) => zakuro_gpu::PanelImage::Gpu(found),
+                        None => zakuro_gpu::PanelImage::Pixels(screen_pixels_addr(gpu, guest, zakuro_common::Screen::Top, left_addr, black), zakuro_common::Screen::Top.width(), zakuro_common::Screen::Top.height()),
+                    };
+                    let right_image = match screen_ref_addr(gpu, guest, zakuro_common::Screen::Top, right_eye_addr, black) {
+                        Some(found) => zakuro_gpu::PanelImage::Gpu(found),
+                        None => zakuro_gpu::PanelImage::Pixels(screen_pixels_addr(gpu, guest, zakuro_common::Screen::Top, right_eye_addr, black), zakuro_common::Screen::Top.width(), zakuro_common::Screen::Top.height()),
+                    };
+                    shown[0] = Some((left_image, left_area));
+                    shown[2] = Some((right_image, right_area));
+                } else {
+                    let image = match screen_ref(gpu, guest, zakuro_common::Screen::Top, black) {
+                        Some(found) => zakuro_gpu::PanelImage::Gpu(found),
+                        None => zakuro_gpu::PanelImage::Pixels(screen_pixels(gpu, guest, zakuro_common::Screen::Top, black), zakuro_common::Screen::Top.width(), zakuro_common::Screen::Top.height()),
+                    };
+                    shown[0] = Some((image, area));
+                }
+            }
+            if let Some(area) = areas[1] {
+                let image = match screen_ref(gpu, guest, zakuro_common::Screen::Bottom, black) {
                     Some(found) => zakuro_gpu::PanelImage::Gpu(found),
-                    None => zakuro_gpu::PanelImage::Pixels(screen_pixels(gpu, guest, screen, black), screen.width(), screen.height()),
+                    None => zakuro_gpu::PanelImage::Pixels(screen_pixels(gpu, guest, zakuro_common::Screen::Bottom, black), zakuro_common::Screen::Bottom.width(), zakuro_common::Screen::Bottom.height()),
                 };
-                shown[index] = Some((image, area));
+                shown[1] = Some((image, area));
             }
             gpu.present_panel(shown, cursor, overlays, smooth, interpolate, frames);
             if let Some((presents, waiter)) = presents {
@@ -1481,13 +1525,21 @@ fn grow(pixels: &[u8], width: u32, scale: u32) -> Vec<u8> {
 /// the picture the host's GPU drew for a screen, when it is still what the
 /// screen shows.
 fn screen_ref(gpu: &mut Gpu, guest: &mut GuestMemory, screen: zakuro_common::Screen, black: bool) -> Option<zakuro_gpu::ScreenRef> {
+    let index = match screen {
+        zakuro_common::Screen::Top => 0,
+        zakuro_common::Screen::Bottom => 1,
+    };
+    let address = gpu.shown_address(index);
+    screen_ref_addr(gpu, guest, screen, address, black)
+}
+
+fn screen_ref_addr(gpu: &mut Gpu, guest: &mut GuestMemory, screen: zakuro_common::Screen, address: u32, black: bool) -> Option<zakuro_gpu::ScreenRef> {
     let (width, height) = (screen.width(), screen.height());
     let index = match screen {
         zakuro_common::Screen::Top => 0,
         zakuro_common::Screen::Bottom => 1,
     };
     let config = gpu.framebuffers[index];
-    let address = gpu.shown_address(index);
     let format = config.color_format();
     let bpp = format.bytes_per_pixel() as u32;
     // plain buffers a row per screen column, as display transfers leave
@@ -1518,12 +1570,20 @@ fn screen_pixels(gpu: &mut Gpu, guest: &mut GuestMemory, screen: zakuro_common::
         zakuro_common::Screen::Top => 0,
         zakuro_common::Screen::Bottom => 1,
     };
+    let address = gpu.shown_address(index);
+    screen_pixels_addr(gpu, guest, screen, address, black)
+}
+
+fn screen_pixels_addr(gpu: &mut Gpu, guest: &mut GuestMemory, screen: zakuro_common::Screen, address: u32, black: bool) -> Vec<u8> {
+    let index = match screen {
+        zakuro_common::Screen::Top => 0,
+        zakuro_common::Screen::Bottom => 1,
+    };
     let config = gpu.framebuffers[index];
     let width = screen.width();
     let height = screen.height();
     let mut out = vec![0u8; (width * height * 4) as usize];
 
-    let address = gpu.shown_address(index);
     if black || address == 0 {
         return out;
     }

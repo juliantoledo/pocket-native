@@ -19,7 +19,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 engine=$(command -v podman || command -v docker) || { echo "the build needs podman or docker"; exit 1; }
-image=pocket-native-android:$(sha256sum "$repo/scripts/android/Containerfile" | cut -c1-12)
+image=pocket-native-android:$(cat "$repo/scripts/android/Containerfile" "$repo/scripts/android/xr-deps/build.gradle.kts" | sha256sum | cut -c1-12)
 if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
     echo "== making the Android build container, once (the NDK is about 1 GB)"
     "$engine" build -f "$repo/scripts/android/Containerfile" -t "$image" "$repo/scripts/android"
@@ -27,9 +27,14 @@ fi
 mkdir -p "$out/.work-android"
 llvm=$(sed -n 's/.*String LLVM = "\(.*\)";/\1/p' "$repo/scripts/android/java/io/github/pocketnative/Builder.java")
 sum=$(sed -n 's/.*LLVM_SHA256 = "\(.*\)";/\1/p' "$repo/scripts/android/java/io/github/pocketnative/Builder.java")
-[ -n "${LLVM_ZIP:-}" ] && [ -f "$LLVM_ZIP" ] || { echo "LLVM_ZIP names llvm-$llvm-android.zip, which kit/build-llvm.sh android makes"; exit 2; }
-[ "$(sha256sum "$LLVM_ZIP" | cut -c1-64)" = "$sum" ] || { echo "$LLVM_ZIP isn't the compiler Builder.java expects (LLVM_SHA256)"; exit 2; }
-cp "$LLVM_ZIP" "$out/.work-android/llvm-$llvm-android.zip"
+if [ -n "${LLVM_ZIP:-}" ]; then
+    [ -f "$LLVM_ZIP" ] || { echo "LLVM_ZIP does not exist: $LLVM_ZIP"; exit 2; }
+    [ "$(sha256sum "$LLVM_ZIP" | cut -c1-64)" = "$sum" ] || { echo "$LLVM_ZIP isn't the compiler Builder.java expects (LLVM_SHA256)"; exit 2; }
+    cp "$LLVM_ZIP" "$out/.work-android/llvm-$llvm-android.zip"
+elif [ $test != 1 ]; then
+    echo "LLVM_ZIP names llvm-$llvm-android.zip, which kit/build-llvm.sh android makes"
+    exit 2
+fi
 user=(--user "$(id -u):$(id -g)")
 [ "$(basename "$engine")" = podman ] && user=(--userns=keep-id)
 mounts=(-v "$repo:/src:ro" -v "$out/.work-android:/work" -v "$out:/out")

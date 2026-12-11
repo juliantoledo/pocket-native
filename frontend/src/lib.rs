@@ -30,6 +30,7 @@ mod readahead;
 mod settings;
 mod sound;
 mod touch;
+pub mod xr;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -67,7 +68,7 @@ fn apply_options(system: &mut System, game: &GameSettings, profile: &Profile, ba
     system.set_bottom_full_rate(full_rate);
     let advanced = Advanced::of(game, profile);
     system.set_skip_bottom(advanced.skip_bottom);
-    system.set_skip_right_eye(advanced.skip_right_eye);
+    system.set_skip_right_eye(!xr::is_stereo() && advanced.skip_right_eye);
 }
 
 /// a .3ds/.cci image's title id from its header, 0 for anything else.
@@ -159,6 +160,9 @@ pub fn run(mut args: Vec<String>) {
     if let Some(rotate) = rotate {
         std::env::set_var("ZAKURO_PANEL_ROTATE", rotate);
     }
+    let initial_resolution = std::env::var("ZAKURO_RESOLUTION").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.resolution);
+    xr::set_current_resolution_quarters((initial_resolution * 4.0).round() as i32);
+    let initial_slider = if xr::is_stereo() { xr::depth_percent() as f32 / 100.0 } else { 0.0 };
     let config = Config {
         recompiled: std::env::var("ZAKURO_RECOMPILED").ok().filter(|_| advanced.recompiled).map(Into::into),
         hardware_renderer: true,
@@ -168,8 +172,9 @@ pub fn run(mut args: Vec<String>) {
         region: game.region,
         user_name: settings.name.clone(),
         new3ds: advanced.new3ds,
+        slider_3d: initial_slider,
         // ZAKURO_RESOLUTION=2.5 over the menu's, for trying one
-        resolution: std::env::var("ZAKURO_RESOLUTION").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.resolution),
+        resolution: initial_resolution,
         // ZAKURO_CLOCK=milliseconds since 1900 starts the clock there, as boot
         // takes it, so that a scripted run meets the same encounters
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
@@ -304,9 +309,31 @@ pub fn run(mut args: Vec<String>) {
     // ZAKURO_SLOW_FRAMES=ms logs every frame that took longer to run
     let slow: Option<f64> = std::env::var("ZAKURO_SLOW_FRAMES").ok().and_then(|ms| ms.parse().ok());
     prepare_shaders(&mut system, &font, &settings, &pad);
+    xr::notify_emulation_started(title_id);
+    let mut last_xr_stereo = xr::is_stereo();
+    let mut last_xr_depth = xr::depth_percent();
+    let mut last_fps_frame = frame_number;
     let hint = if probe.is_none() { hint::Hint::new(frame) } else { None };
     loop {
         let began = Instant::now();
+        // Sync live Android XR stereo 3D, depth slider, and resolution changes.
+        let cur_xr_stereo = xr::is_stereo();
+        let cur_xr_depth = xr::depth_percent();
+        if cur_xr_stereo != last_xr_stereo || cur_xr_depth != last_xr_depth {
+            last_xr_stereo = cur_xr_stereo;
+            last_xr_depth = cur_xr_depth;
+            let slider = if cur_xr_stereo { cur_xr_depth as f32 / 100.0 } else { 0.0 };
+            system.set_slider_3d(slider);
+            zakuro_gpu::set_stereo_sbs(cur_xr_stereo);
+            let adv = Advanced::of(&game, &profile);
+            system.set_skip_right_eye(!cur_xr_stereo && adv.skip_right_eye);
+        }
+        if let Some(quarters) = xr::take_pending_resolution_quarters() {
+            let scale = quarters as f32 / 4.0;
+            settings.resolution = scale;
+            system.set_resolution_scale(scale);
+            settings::save(&settings_path, &settings);
+        }
         let (mut keys, mut axes, fingers, second_touch, pad_used, osh_pb, motion) = {
             let mut pad = pad.lock().unwrap();
             let keys: HashSet<u16> = pad.keys.union(&pad.let_go).copied().collect();
@@ -347,7 +374,7 @@ pub fn run(mut args: Vec<String>) {
         }
         // the touch controls hold keys and the circle pad as the gamepad
         // would, and the fingers on none of them touch the screens
-        let on_screen = (settings.touch_controls && !pad_used).then(|| controls.hold(&font, zakuro_gpu::layout_size(), layout::shown(&settings), &fingers));
+        let on_screen = (settings.touch_controls && !pad_used && !xr::is_active()).then(|| controls.hold(&font, zakuro_gpu::layout_size(), layout::shown(&settings), &fingers));
         let screen_touch = match &on_screen {
             Some(held) => {
                 keys.extend(&held.keys);
@@ -376,8 +403,10 @@ pub fn run(mut args: Vec<String>) {
         }
         let tapped = fn_alone && held.contains(&FN) && !keys.contains(&FN);
         fn_alone &= !tapped;
-        // L3 and R2 together do the same, for handhelds with no FN
-        let tapped = tapped || [L3, R2].iter().all(|key| keys.contains(key)) && ![L3, R2].iter().all(|key| held.contains(key));
+        // L3 and R2 together do the same, for handhelds with no FN; XR Menu button too.
+        let tapped = tapped
+            || xr::take_toggle_menu()
+            || [L3, R2].iter().all(|key| keys.contains(key)) && ![L3, R2].iter().all(|key| held.contains(key));
 
         if let Some(open) = typing.as_mut() {
             // a finger in the keyboard's pixels, over the bottom screen
@@ -443,9 +472,15 @@ pub fn run(mut args: Vec<String>) {
                     let advanced = Advanced::of(&game, &profile);
                     (most_skipped, shown_only) = (fixed_skip.unwrap_or(advanced.frame_skip), advanced.shown_only);
                     apply_power(settings.power);
+                    let res_q = (settings.resolution * 4.0).round() as i32;
+                    if res_q != xr::current_resolution_quarters() {
+                        xr::set_current_resolution_quarters(res_q);
+                        system.set_resolution_scale(settings.resolution);
+                    }
                     menu_drawn = false;
                 }
                 Action::Resume => {
+                    xr::set_menu_open(false);
                     settings::save(&settings_path, &settings);
                     (game.layout, game.swapped, game.frame_cap) = (Some(settings.layout), Some(settings.swapped), Some(settings.frame_cap));
                     settings::save(&game_path, &game);
@@ -476,8 +511,9 @@ pub fn run(mut args: Vec<String>) {
                 Action::Quit => break,
             }
             if menu.open {
+                xr::set_menu_open(true);
                 let drawn_controls = controls_overlay.as_ref().map(|overlay| Arc::as_ptr(overlay) as usize);
-                if !menu_drawn || drawn_controls != menu_controls {
+                if !menu_drawn || drawn_controls != menu_controls || xr::take_force_present() {
                     if !menu_drawn {
                         let mut canvas = Canvas::new(&font, PANEL);
                         menu.draw(&mut canvas, &settings, &game, &profile, &title);
@@ -489,6 +525,7 @@ pub fn run(mut args: Vec<String>) {
                 std::thread::sleep(frame);
                 continue;
             }
+            xr::set_menu_open(false);
         }
 
         // L3 stands in for FN on handhelds with no FN
@@ -575,7 +612,7 @@ pub fn run(mut args: Vec<String>) {
         // a finger on the bottom screen where it is shown touches there, and
         // moves the cursor along: on the panel, unless the bottom screen is on
         // a second window by itself, or there
-        let bottom_alone = zakuro_gpu::second_window() && !settings.swapped;
+        let bottom_alone = zakuro_gpu::second_window() && (xr::is_active() || !settings.swapped);
         if let Some((across, down)) = second_touch.filter(|_| bottom_alone) {
             cursor = ((across * 320.0).clamp(0.0, 319.0), (down * 240.0).clamp(0.0, 239.0));
             touching = true;
@@ -669,11 +706,19 @@ pub fn run(mut args: Vec<String>) {
             rendered += 1;
         }
         let every = if interpolating { 60 / settings.interpolate_to as u64 } else { (60.0 / cap).ceil().max(1.0) as u64 };
-        if !skip && frame_number >= presented + every {
+        let force_xr_present = xr::take_force_present();
+        if force_xr_present || (!skip && frame_number >= presented + every) {
             presented = frame_number;
             fps += 1;
-            let second = fps_since.elapsed() >= Duration::from_secs(1);
+            let elapsed = fps_since.elapsed();
+            let second = elapsed >= Duration::from_secs(1);
             if second {
+                let secs = elapsed.as_secs_f64().max(0.001);
+                let emu_frames = frame_number.saturating_sub(last_fps_frame) as f64;
+                let speed_pct = ((emu_frames / 60.0 / secs) * 100.0 + 0.5) as u32;
+                let live_fps = ((fps as f64 / secs) + 0.5) as u32;
+                xr::set_perf_stats(live_fps, speed_pct);
+                last_fps_frame = frame_number;
                 (last_fps, fps, fps_since) = (fps, 0, Instant::now());
             }
             let said = note.filter(|(_, at)| at.elapsed() < Duration::from_secs(2)).map(|(said, _)| said);
@@ -752,6 +797,7 @@ pub fn run(mut args: Vec<String>) {
         system.stop_gpu();
         std::process::exit(code);
     }
+    xr::set_running(false);
     settings::save(&settings_path, &settings);
     (game.layout, game.swapped, game.frame_cap) = (Some(settings.layout), Some(settings.swapped), Some(settings.frame_cap));
     settings::save(&game_path, &game);

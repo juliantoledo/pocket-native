@@ -20,7 +20,12 @@ use registers::*;
 pub use overlay::{fitted, Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub use renderer::{DrawCall, Renderer, SoftwareRenderer};
 #[cfg(feature = "gles")]
-pub use raster::gles::{compiling, compiling_stand_ins, loaded_programs, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_window, stacked};
+pub use raster::gles::{compiling, compiling_stand_ins, loaded_programs, preparing, skip_preparing, waited_draws, layout_scale, layout_size, note_compiler_crash, panel_timing, second_window, set_drops, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_stereo_sbs, set_top_crop, set_window, stacked, stereo_sbs, wait_window_released};
+
+#[cfg(not(feature = "gles"))]
+pub fn stereo_sbs() -> bool {
+    false
+}
 
 /// how the GPU reaches guest memory.
 pub trait GpuMemory {
@@ -274,6 +279,9 @@ pub struct Gpu {
     /// those instead.
     stale: [Vec<u32>; 2],
     fresh: [Option<u32>; 2],
+    /// most recently drawn right-eye buffer for the top screen, kept apart
+    /// from `fresh[0]` so stereoscopic 3D never substitutes one eye for another.
+    fresh_right: Option<u32>,
     /// display transfers into the top screen's buffers the frameskip let
     /// through, the pictures of the title's that are shown.
     pub top_pictures: u64,
@@ -287,8 +295,8 @@ pub struct Gpu {
     /// pictures left out.
     pub pictures: u64,
     /// the screen transfer count and the buffers shown when the panel last
-    /// showed the screens.
-    pub presented: Option<(u64, u32, u32)>,
+    /// showed the screens (including the top right-eye buffer for stereo 3D).
+    pub presented: Option<(u64, u32, u32, u32)>,
     /// the frame the last picture went up at.
     pub presented_frame: u64,
     /// the last present showed something new, which an interpolated
@@ -427,6 +435,7 @@ impl Gpu {
             screen_buffers: Vec::new(),
             stale: [Vec::new(), Vec::new()],
             fresh: [None, None],
+            fresh_right: None,
             top_pictures: 0,
             command_lists: 0,
             draw_calls: 0,
@@ -695,6 +704,8 @@ impl Gpu {
             self.stale[screen].retain(|&stale| stale != buffer);
             if self.skipping {
                 self.stale[screen].push(buffer);
+            } else if screen == 0 && self.right_buffers.contains(&buffer) {
+                self.fresh_right = Some(buffer);
             } else {
                 self.fresh[screen] = Some(buffer);
             }
@@ -1053,11 +1064,23 @@ impl Gpu {
         Ok(())
     }
 
+    /// changes the host GPU resolution scale while running.
+    pub fn set_resolution_scale<M: GpuMemory>(&mut self, memory: &mut M, scale: f32) -> Result<f32, String> {
+        #[cfg(feature = "gles")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            return hardware.rescale(memory, scale);
+        }
+        #[cfg(not(feature = "gles"))]
+        let _ = (memory, scale);
+        Ok(1.0)
+    }
+
     /// shows the screens on the panel the GPU drives itself, each in its
-    /// area, left, top, width and height in the panel's pixels, the overlays
-    /// over them, the top screen filtered when smooth and a picture halfway
-    /// between its last two shown first when interpolating.
-    pub fn present_panel(&mut self, shown: [Option<(PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<Overlay>>, smooth: bool, interpolate: bool, frames: u32) {
+    /// area, left, top, width and height in the panel's pixels (index 2 is
+    /// the top right eye when stereoscopic side-by-side is active), the
+    /// overlays over them, the top screen filtered when smooth and a picture
+    /// halfway between its last two shown first when interpolating.
+    pub fn present_panel(&mut self, shown: [Option<(PanelImage, [i32; 4])>; 3], cursor: Option<(i32, i32)>, overlays: Vec<std::sync::Arc<Overlay>>, smooth: bool, interpolate: bool, frames: u32) {
         #[cfg(feature = "gles")]
         if let Some(hardware) = self.resources.hardware.as_mut().or(self.panel.as_mut()) {
             hardware.present(shown, cursor, overlays, smooth, interpolate, frames);
@@ -1270,7 +1293,11 @@ impl Gpu {
         let hardware = self.resources.hardware.is_some();
         #[cfg(not(feature = "gles"))]
         let hardware = false;
-        if !hardware || self.twins.off || !self.immediate.vertices.is_empty() {
+        #[cfg(feature = "gles")]
+        let stereo_active = raster::gles::stereo_sbs();
+        #[cfg(not(feature = "gles"))]
+        let stereo_active = false;
+        if !hardware || self.twins.off || stereo_active || !self.immediate.vertices.is_empty() {
             return false;
         }
         let here = self.draw_buffers(memory);
@@ -1532,8 +1559,12 @@ impl Gpu {
             }
             (self.screens_drawn, self.skipping_frame) = (screen, skip_draws);
             let target = self.internal[REG_COLOR_BUFFER_ADDRESS] << 3;
+            #[cfg(feature = "gles")]
+            let stereo_active = raster::gles::stereo_sbs();
+            #[cfg(not(feature = "gles"))]
+            let stereo_active = false;
             self.right_eye_candidate = screen == 2 && self.stereo && !self.right_eye_wrong && self.left_eye == Some(target);
-            let right_eye = self.right_eye_candidate && fast() && self.skip_right_eye && self.right_eye_seen >= 4;
+            let right_eye = self.right_eye_candidate && fast() && self.skip_right_eye && !stereo_active && self.right_eye_seen >= 4;
             if screen == 2 {
                 self.left_eye = None;
             }
@@ -1618,6 +1649,20 @@ impl Gpu {
             Some(fresh) if self.stale[screen].contains(&shown) => fresh,
             _ => shown,
         }
+    }
+
+    /// the top screen's right-eye framebuffer address when stereoscopic output
+    /// is active (distinct non-zero right buffer), or none for 2D frames.
+    pub fn shown_right_address(&self) -> Option<u32> {
+        let config = &self.framebuffers[0];
+        if !config.is_stereo() {
+            return None;
+        }
+        let shown = config.address_right();
+        Some(match self.fresh_right {
+            Some(fresh) if self.stale[0].contains(&shown) => fresh,
+            _ => shown,
+        })
     }
 
     /// a draw the command list asked for, kept out of the register write

@@ -230,7 +230,7 @@ impl Default for Settings {
             right_stick: RightStick::Cursor,
             reverse_tilt_x: false,
             reverse_tilt_y: false,
-            touch_controls: cfg!(target_os = "android"),
+            touch_controls: cfg!(target_os = "android") && !crate::xr::is_xr_device(),
             name: "Player".into(),
         }
     }

@@ -18,6 +18,7 @@
 #![cfg(target_os = "android")]
 
 mod builder;
+mod xr;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ use jni::{JNIEnv, JavaVM, NativeMethod};
 use pocket_native::input::{self, Pad, A, B, DOWN, FN, L1, L2, L3, LEFT, R1, R2, R3, RIGHT, SELECT, START, UP, X, Y};
 
 /// how far the frontend's sticks go, as input::stick takes them.
-const STICK: f32 = 1800.0;
+pub(crate) const STICK: f32 = 1800.0;
 /// AINPUT_SOURCE_CLASS_JOYSTICK and AINPUT_SOURCE_TOUCHSCREEN's bits.
 const JOYSTICK: u32 = 0x0000_0010;
 const TOUCHSCREEN: u32 = 0x0000_1002;
@@ -55,23 +56,38 @@ fn android_main(app: AndroidApp) {
         let _ = std::fs::write("data/panic.txt", info.to_string());
     }));
 
-    // the screens can only go up once the activity has its window
+    // Store VM and activity early so XR callbacks work during startup too.
+    ACTIVITY.store(app.activity_as_ptr(), Ordering::Relaxed);
+    VM.store(app.vm_as_ptr(), Ordering::Relaxed);
+    let _ = pocket_native::xr::ON_EMULATION_STARTED.set(notify_emulation_started);
+    let _ = pocket_native::xr::ON_MENU_CHANGED.set(notify_menu_changed);
+
+    // the screens can only go up once the activity (or XR SurfaceEntity) has its window
     let mut window = None;
-    while window.is_none() {
-        app.poll_events(Some(Duration::from_millis(100)), |event| {
+    while window.is_none() && xr::xr_primary_window().is_null() {
+        app.poll_events(Some(Duration::from_millis(50)), |event| {
             if let PollEvent::Main(MainEvent::InitWindow { .. }) = event {
                 window = app.native_window();
             }
         });
     }
-    let window = window.unwrap();
-    let (window_width, window_height) = (window.width(), window.height());
+    let (window_width, window_height) = if let Some(ref w) = window {
+        MAIN_WINDOW.store(w.ptr().as_ptr().cast(), Ordering::Release);
+        (w.width(), w.height())
+    } else {
+        (1600, 960)
+    };
     // a window half again taller than wide is both panels stacked, as
     // GammaOS's DualStack gives it to an app on its list: 640x960 on the RG
     // DS, where the app's own is 640x480. A phone held upright is taller still
-    let stacked = window_height * 2 == window_width * 3;
+    let stacked = !pocket_native::xr::is_xr_device() && window_height * 2 == window_width * 3;
     zakuro_gpu::set_stacked(stacked);
-    zakuro_gpu::set_window(window.ptr().as_ptr().cast());
+    let xr_win = xr::xr_primary_window();
+    if !xr_win.is_null() {
+        zakuro_gpu::set_window(xr_win);
+    } else if let Some(ref w) = window {
+        zakuro_gpu::set_window(w.ptr().as_ptr().cast());
+    }
     for axis in [Axis::Z, Axis::Rz, Axis::Rx, Axis::Ry, Axis::HatX, Axis::HatY, Axis::Ltrigger, Axis::Rtrigger, Axis::Gas, Axis::Brake] {
         app.enable_motion_axis(axis);
     }
@@ -79,15 +95,13 @@ fn android_main(app: AndroidApp) {
     let pad = input::share();
     if stacked {
         log::info!("a {window_width}x{window_height} window, both panels stacked by GammaOS's DualStack");
-    } else if !own.join("config").join("one-screen").exists() {
+    } else if !pocket_native::xr::is_xr_device() && !own.join("config").join("one-screen").exists() {
         match show_second_screen(&app) {
             Ok(true) => log::info!("asked for the second screen"),
             Ok(false) => log::info!("no second display, both screens on this one"),
             Err(error) => log::warn!("could not show the second screen, {error}"),
         }
     }
-    ACTIVITY.store(app.activity_as_ptr(), Ordering::Relaxed);
-    VM.store(app.vm_as_ptr(), Ordering::Relaxed);
     let _ = pocket_native::BEFORE_EXIT.set(finish);
     {
         let pad = pad.clone();
@@ -96,7 +110,6 @@ fn android_main(app: AndroidApp) {
     let rom = folder.join("game.3ds").to_string_lossy().into_owned();
     let game = std::thread::Builder::new().name("game".into()).spawn(move || pocket_native::run(vec![rom])).expect("a thread for the game");
 
-    let mut window = Some(window);
     let mut last_size = None;
     loop {
         app.poll_events(Some(Duration::from_millis(8)), |event| match event {
@@ -104,15 +117,23 @@ fn android_main(app: AndroidApp) {
             PollEvent::Main(MainEvent::Pause) => input::PAUSED.store(true, Ordering::Relaxed),
             PollEvent::Main(MainEvent::Resume { .. }) => input::PAUSED.store(false, Ordering::Relaxed),
             // its window goes while it is away, the renderer letting go of it
-            // first, and a new one comes back
+            // first, and a new one comes back. In Android XR spatial mode, the
+            // primary renderer targets XR's SurfaceEntity so hiding MainPanelEntity
+            // must not detach the XR primary surface.
             PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
-                zakuro_gpu::set_window(std::ptr::null_mut());
+                MAIN_WINDOW.store(std::ptr::null_mut(), Ordering::Release);
+                if xr::xr_primary_window().is_null() {
+                    zakuro_gpu::set_window(std::ptr::null_mut());
+                }
                 window = None;
             }
             PollEvent::Main(MainEvent::InitWindow { .. }) => {
                 window = app.native_window();
-                if let Some(window) = &window {
-                    zakuro_gpu::set_window(window.ptr().as_ptr().cast());
+                if let Some(ref w) = window {
+                    MAIN_WINDOW.store(w.ptr().as_ptr().cast(), Ordering::Release);
+                    if xr::xr_primary_window().is_null() {
+                        zakuro_gpu::set_window(w.ptr().as_ptr().cast());
+                    }
                 }
             }
             // closed for good, which ends the game as quitting from the menu does
@@ -127,8 +148,9 @@ fn android_main(app: AndroidApp) {
             PORTRAIT.store(height > width, Ordering::Relaxed);
             ROTATION.store(display_rotation(&app), Ordering::Relaxed);
         }
-        if let (Ok(mut events), Some(size)) = (app.input_events_iter(), size) {
-            while events.next(|event| handle(event, &pad, size)) {}
+        if let Ok(mut events) = app.input_events_iter() {
+            let input_size = size.unwrap_or((1600, 960));
+            while events.next(|event| handle(event, &pad, input_size)) {}
         }
         // run only returns when it panicked, it ends the process otherwise
         if game.is_finished() {
@@ -283,10 +305,10 @@ fn handle(event: &InputEvent, pad: &std::sync::Mutex<Pad>, size: (i32, i32)) -> 
 
 /// set once the d-pad has come as keys, after which the hat's axes no
 /// longer let go of keys the d-pad holds.
-static HATS_AS_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static HATS_AS_KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// an Android key as the R36S numbers it, which the frontend goes by.
-fn button(key: Keycode) -> Option<u16> {
+pub(crate) fn button(key: Keycode) -> Option<u16> {
     let code = match key {
         Keycode::ButtonA => A,
         Keycode::ButtonB => B,
@@ -326,12 +348,45 @@ fn to_layout(x: f32, y: f32, (width, height): (i32, i32)) -> (f32, f32) {
     ((x - left) / scale, (y - top) / scale)
 }
 
+/// the NativeActivity's own window, kept so XR spatial mode can restore it cleanly.
+pub(crate) static MAIN_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
 /// the second display's window, acquired from its surface, null for none.
-static SECOND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) static SECOND: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// the activity and its VM, for finishing it from the game's thread.
 static ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static VM: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+fn notify_emulation_started() {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return;
+    }
+    // SAFETY: the VM and activity live as long as the app.
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else { return };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    let _ = env.call_method(&activity, "onEmulationStarted", "()V", &[]);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+fn notify_menu_changed(open: bool) {
+    let (vm, activity) = (VM.load(Ordering::Relaxed), ACTIVITY.load(Ordering::Relaxed));
+    if vm.is_null() || activity.is_null() {
+        return;
+    }
+    // SAFETY: the VM and activity live as long as the app.
+    let Ok(vm) = (unsafe { JavaVM::from_raw(vm.cast()) }) else { return };
+    let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
+    let activity = unsafe { JObject::from_raw(activity.cast()) };
+    let _ = env.call_method(&activity, "onMenuVisibilityChanged", "(Z)V", &[JValue::Bool(u8::from(open))]);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
 
 /// finishes the activity with the game's exit code: 3 has the launcher start
 /// the game again.

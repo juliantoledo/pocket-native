@@ -36,7 +36,7 @@ use display::*;
 use prepare::Precache;
 use programs::*;
 use sources::*;
-pub use display::{layout_scale, layout_size, panel_timing, second_window, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_top_crop, set_window, stacked};
+pub use display::{layout_scale, layout_size, panel_timing, second_window, set_second_shows_top, set_second_stretched, set_second_window, set_stacked, set_stereo_sbs, set_top_crop, set_window, stacked, stereo_sbs, wait_window_released};
 pub use programs::{compiling, compiling_stand_ins, loaded_programs, note_compiler_crash, preparing, skip_preparing, waited_draws};
 pub(crate) use programs::{COMPILING, WAITED};
 
@@ -1734,7 +1734,7 @@ impl Worker {
                     if let Some(output) = output {
                         let ((width, height), turn) = panel_shape(&output);
                         set_layout(if turn.is_some() { (height, width) } else { (width, height) });
-                        PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, textures: [None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None }));
+                        PANEL.with(|screen| *screen.borrow_mut() = Some(Panel { egl, output, program: None, textures: [None, None, None], empty: None, linear: None, overlay: None, overlay_textures: HashMap::new(), between: Between::default(), canvas: None, second: None }));
                     }
                     // SAFETY: on the GL thread, its context current
                     let _ = programs::RENDERER.set(unsafe { format!("{} ({})", gl.get_parameter_string(glow::RENDERER), gl.get_parameter_string(glow::VERSION)) });
@@ -2182,6 +2182,51 @@ impl Gles {
     pub fn set_scale(&mut self, scale: f32) -> f32 {
         self.quarters = (scale * 4.0).round().clamp(4.0, 16.0) as u32;
         self.quarters as f32 / 4.0
+    }
+
+    /// changes the resolution scale while running by writing back dirty
+    /// surfaces and releasing cached textures so new draws recreate them at
+    /// the updated resolution.
+    pub(crate) fn rescale<M: GpuMemory>(&mut self, memory: &mut M, scale: f32) -> Result<f32, String> {
+        let new_quarters = (scale * 4.0).round().clamp(4.0, 16.0) as u32;
+        if new_quarters == self.quarters {
+            return Ok(self.quarters as f32 / 4.0);
+        }
+        let dirty: Vec<usize> = (0..self.surfaces.len()).filter(|&i| self.surfaces[i].dirty.is_some()).collect();
+        self.write_back(memory, dirty)?;
+        let (mut textures, mut framebuffers) = (Vec::new(), Vec::new());
+        for s in self.surfaces.drain(..) {
+            textures.push(s.texture);
+            for (texture, framebuffer) in [s.upright, s.packed].into_iter().flatten() {
+                textures.push(texture);
+                framebuffers.push(framebuffer);
+            }
+        }
+        for (_, (texture, framebuffer)) in self.copies.drain() {
+            textures.push(texture);
+            framebuffers.push(framebuffer);
+        }
+        self.copied.clear();
+        self.over_drawing.clear();
+        for (_, framebuffer) in self.framebuffers.drain() {
+            framebuffers.push(framebuffer);
+        }
+        self.quarters = new_quarters;
+        let gl = self.gl;
+        self.worker.post_keeping(move || {
+            disturb();
+            // SAFETY: on the GL thread, after every draw that used them
+            unsafe {
+                for framebuffer in framebuffers {
+                    gl.delete_framebuffer(framebuffer);
+                }
+                for texture in textures {
+                    gl.delete_texture(texture);
+                }
+            }
+        });
+        log::info!("resolution scale changed live to {}x", self.quarters as f32 / 4.0);
+        Ok(self.quarters as f32 / 4.0)
     }
 
     /// a length of the console's in the surfaces' pixels: whole for any
@@ -4222,13 +4267,15 @@ impl Gles {
         link(&self.gl, vertex, fragment)
     }
 
-    pub(crate) fn present(&mut self, shown: [Option<(crate::PanelImage, [i32; 4])>; 2], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: bool, frames: u32) {
+    pub(crate) fn present(&mut self, shown: [Option<(crate::PanelImage, [i32; 4])>; 3], cursor: Option<(i32, i32)>, overlays: Vec<Arc<crate::Overlay>>, smooth: bool, interpolate: bool, frames: u32) {
         if self.precache.is_some() {
             self.precache_some(std::time::Duration::from_millis(100));
         }
+        let stereo = stereo_sbs();
         let mut parts = Vec::new();
         for (index, item) in shown.into_iter().enumerate() {
             let Some((image, area)) = item else { continue };
+            let top = index != 1;
             match image {
                 crate::PanelImage::Gpu(screen) => {
                     let (width, height) = screen.size;
@@ -4238,13 +4285,13 @@ impl Gles {
                     if let Some(s) = found {
                         let up = |length: u32| self.up(length) as i32;
                         let screen = [up(screen.rows.1), up(screen.columns), up(s.height), up(screen.rows.0)];
-                        let top = index == 0;
                         // the bottom screen too once it is drawn bigger, its pixels no longer the console's
                         let smooth = smooth && (top || self.scaled());
-                        parts.push(Part::Surface { texture: s.texture, screen, area, smooth, top, picture: (interpolate && top).then_some(s.version) });
+                        let picture = (interpolate && index == 0 && !stereo).then_some(s.version);
+                        parts.push(Part::Surface { texture: s.texture, screen, area, smooth, top, picture });
                     }
                 }
-                crate::PanelImage::Pixels(pixels, width, height) => parts.push(Part::Pixels { index, pixels, width, height, area, smooth: smooth && index == 0 }),
+                crate::PanelImage::Pixels(pixels, width, height) => parts.push(Part::Pixels { index, pixels, width, height, area, smooth: smooth && top }),
             }
         }
         if let Some((x, y)) = cursor {
